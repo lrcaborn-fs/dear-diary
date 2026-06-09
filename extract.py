@@ -303,9 +303,8 @@ def discover_sessions(source_dir: str) -> List[dict]:
     return sessions
 
 
-def _get_session_last_timestamp(file_path: str) -> Optional[datetime]:
-    """Return the timestamp of the last message with a timestamp field."""
-    last_ts = None
+def _session_has_activity_on_date(file_path: str, target_date: date, local_tz) -> bool:
+    """Return True if the session file has any message timestamped on target_date (local TZ)."""
     try:
         with open(file_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -319,27 +318,41 @@ def _get_session_last_timestamp(file_path: str) -> Optional[datetime]:
                 ts_str = msg.get("timestamp")
                 if ts_str:
                     try:
-                        last_ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        if ts.astimezone(local_tz).date() == target_date:
+                            return True
                     except ValueError:
                         pass
-    except (OSError, PermissionError) as e:
-        print(f"WARNING: could not read {file_path}: {e}", file=sys.stderr)
-    return last_ts
+    except (OSError, PermissionError):
+        pass
+    return False
+
+
+def _message_is_on_date(msg: dict, target_date: date, local_tz) -> bool:
+    """Return True if msg's timestamp falls on target_date in local_tz, or if no timestamp."""
+    ts_str = msg.get("timestamp")
+    if not ts_str:
+        return True
+    try:
+        ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        return ts.astimezone(local_tz).date() == target_date
+    except ValueError:
+        return True
 
 
 def filter_sessions_by_date(
     sessions: List[dict], target_date: date, local_tz
 ) -> List[dict]:
-    """Return sessions whose last-activity date (in local TZ) matches target_date."""
-    matched = []
-    for session in sessions:
-        last_ts = _get_session_last_timestamp(session["file_path"])
-        if last_ts is None:
-            continue
-        local_dt = last_ts.astimezone(local_tz)
-        if local_dt.date() == target_date:
-            matched.append(session)
-    return matched
+    """Return sessions that have at least one message on target_date (local TZ).
+
+    A multi-day session is matched for every date on which it has activity,
+    so its messages appear in the correct per-date diary rather than only
+    in the diary for the session's final day.
+    """
+    return [
+        session for session in sessions
+        if _session_has_activity_on_date(session["file_path"], target_date, local_tz)
+    ]
 
 
 import tempfile as _tempfile
@@ -462,11 +475,16 @@ def extract_messages(session_file: str):
             }
 
 
-def assemble_output(target_date: date, matched_sessions: List[dict]) -> dict:
+def assemble_output(target_date: date, matched_sessions: List[dict], local_tz) -> dict:
     """Extract messages from matched sessions and assemble the output JSON structure.
 
-    Groups sessions by project (using cwd from messages). Each session includes
-    session_id, time_range, git_branch, summary, and messages array.
+    Only messages whose timestamps fall on target_date (local TZ) are included,
+    so multi-day sessions contribute only the work from that specific date.
+    The session summary uses the overall first user message to preserve session
+    identity across context compactions and date boundaries.
+
+    Groups sessions by project (using cwd from target-date messages). Each session
+    includes session_id, time_range, git_branch, summary, and messages array.
     """
     now = datetime.now().astimezone()
 
@@ -478,17 +496,22 @@ def assemble_output(target_date: date, matched_sessions: List[dict]) -> dict:
     subprocess_sessions = 0
 
     for session_meta in matched_sessions:
-        messages = list(extract_messages(session_meta["file_path"]))
-        if not messages:
+        all_messages = list(extract_messages(session_meta["file_path"]))
+        if not all_messages:
             continue
-
-        msg_count = len(messages)
 
         if _is_subprocess_session(session_meta["file_path"]):
             subprocess_sessions += 1
             continue
 
-        # Derive project path from most frequent cwd, fallback to directory name
+        # Filter to messages on target_date
+        messages = [m for m in all_messages if _message_is_on_date(m, target_date, local_tz)]
+        if not messages:
+            continue
+
+        msg_count = len(messages)
+
+        # Derive project path from most frequent cwd in target-date messages
         cwd_counts: Dict[str, int] = {}
         for m in messages:
             c = m.get("cwd")
@@ -499,21 +522,22 @@ def assemble_output(target_date: date, matched_sessions: List[dict]) -> dict:
         if _is_temp_path(project_key):
             continue
 
-        # Time range: first and last message timestamps
+        # Time range: first and last timestamps among target-date messages
         timestamps = [m["timestamp"] for m in messages if m.get("timestamp")]
         time_start = timestamps[0] if timestamps else None
         time_end = timestamps[-1] if timestamps else None
 
-        # Git branch: first message that has one
+        # Git branch: first target-date message that has one
         git_branch = None
         for m in messages:
             if m.get("git_branch"):
                 git_branch = m["git_branch"]
                 break
 
-        # Summary: first user message text, truncated to 200 chars
+        # Summary: first user message from the full session, so session identity is
+        # preserved even when today's first message is a context-compaction summary
         summary = None
-        for m in messages:
+        for m in all_messages:
             if m["role"] == "user":
                 summary = m["text"][:200]
                 break
@@ -580,7 +604,7 @@ def main(argv=None):
         print(f"Extracting for: {d}", file=sys.stderr)
         matched = filter_sessions_by_date(all_sessions, d, local_tz)
         print(f"  {len(matched)} session(s) matched for {d}", file=sys.stderr)
-        data = assemble_output(d, matched)
+        data = assemble_output(d, matched, local_tz)
 
         if git_enabled:
             repos = discover_repo_paths(matched, git_cfg.get("additional_repos", []))

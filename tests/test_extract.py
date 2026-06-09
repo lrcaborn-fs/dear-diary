@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from extract import (
     _is_subprocess_session,
+    _message_is_on_date,
     assemble_output,
     discover_sessions,
     extract_messages,
@@ -122,8 +123,8 @@ class TestFilterSessionsByDate(unittest.TestCase):
             result = filter_sessions_by_date([session], date(2026, 3, 25), local_tz)
             self.assertEqual(len(result), 0)
 
-    def test_midnight_spanning_session_assigned_to_last_message_date(self):
-        """A session with messages on Mar 25 23:50 and Mar 26 00:10 UTC goes to Mar 26 UTC."""
+    def test_session_spanning_midnight_included_for_both_dates(self):
+        """A session with messages on Mar 25 and Mar 26 UTC is matched for both dates."""
         with tempfile.TemporaryDirectory() as tmpdir:
             project_dir = os.path.join(tmpdir, "project")
             os.makedirs(project_dir, exist_ok=True)
@@ -151,18 +152,24 @@ class TestFilterSessionsByDate(unittest.TestCase):
                     f.write(json.dumps(m) + "\n")
 
             session = {"file_path": path, "session_id": "midnight", "project_dir": "project"}
-            # Use UTC timezone so Mar 26 00:10 UTC is Mar 26
             utc = timezone.utc
-            result_mar26 = filter_sessions_by_date([session], date(2026, 3, 26), utc)
             result_mar25 = filter_sessions_by_date([session], date(2026, 3, 25), utc)
-            self.assertEqual(len(result_mar26), 1, "session should be assigned to Mar 26")
-            self.assertEqual(len(result_mar25), 0, "session should NOT be assigned to Mar 25")
+            result_mar26 = filter_sessions_by_date([session], date(2026, 3, 26), utc)
+            self.assertEqual(len(result_mar25), 1, "session should be matched for Mar 25")
+            self.assertEqual(len(result_mar26), 1, "session should also be matched for Mar 26")
+
+    def test_session_not_matched_for_date_with_no_activity(self):
+        """A session with messages only on Mar 25 is not matched for Mar 26."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            session = self._make_session(tmpdir, "s1", "2026-03-25T12:00:00.000Z")
+            result = filter_sessions_by_date([session], date(2026, 3, 26), timezone.utc)
+            self.assertEqual(len(result), 0)
 
 
 class TestAssembleOutput(unittest.TestCase):
     def test_empty_sessions_produces_valid_output(self):
         """No matched sessions → valid JSON with zero stats and empty projects."""
-        data = assemble_output(date(2026, 3, 25), [])
+        data = assemble_output(date(2026, 3, 25), [], timezone.utc)
         self.assertEqual(data["date"], "2026-03-25")
         self.assertIn("extracted_at", data)
         self.assertEqual(data["stats"]["session_count"], 0)
@@ -177,7 +184,7 @@ class TestAssembleOutput(unittest.TestCase):
             "session_id": "test-session",
             "project_dir": "project",
         }
-        data = assemble_output(date(2026, 3, 25), [session])
+        data = assemble_output(date(2026, 3, 25), [session], timezone.utc)
         self.assertIsInstance(data["date"], str)
         self.assertIsInstance(data["extracted_at"], str)
         self.assertIsInstance(data["stats"], dict)
@@ -204,7 +211,7 @@ class TestAssembleOutput(unittest.TestCase):
             "session_id": "test-session",
             "project_dir": "project",
         }
-        data = assemble_output(date(2026, 3, 25), [session])
+        data = assemble_output(date(2026, 3, 25), [session], timezone.utc)
         summary = data["projects"][0]["sessions"][0]["summary"]
         self.assertEqual(summary, "Hello, what can you do?")
 
@@ -214,9 +221,10 @@ class TestAssembleOutput(unittest.TestCase):
             "session_id": "test-session",
             "project_dir": "project",
         }
-        data = assemble_output(date(2026, 3, 25), [session])
+        data = assemble_output(date(2026, 3, 25), [session], timezone.utc)
         self.assertGreater(data["stats"]["session_count"], 0)
         self.assertGreater(data["stats"]["message_count"], 0)
+
     def test_project_key_uses_majority_cwd(self):
         """Session starting in parent dir but moving to subdirectory should be
         grouped under the subdirectory (majority cwd), not the parent."""
@@ -225,7 +233,7 @@ class TestAssembleOutput(unittest.TestCase):
             "session_id": "multi-cwd-session",
             "project_dir": "workspace",
         }
-        data = assemble_output(date(2026, 3, 25), [session])
+        data = assemble_output(date(2026, 3, 25), [session], timezone.utc)
         self.assertEqual(len(data["projects"]), 1)
         # 6 messages have /my-website, 2 have /workspace — majority wins
         self.assertEqual(data["projects"][0]["project"], "/Users/test/workspace/my-website")
@@ -243,7 +251,7 @@ class TestAssembleOutput(unittest.TestCase):
             "session_id": "sub-session",
             "project_dir": "project",
         }
-        data = assemble_output(date(2026, 3, 25), [human_session, subprocess_session])
+        data = assemble_output(date(2026, 3, 25), [human_session, subprocess_session], timezone.utc)
         self.assertEqual(data["stats"]["session_count"], 1)
         self.assertEqual(data["stats"]["subprocess_session_count"], 1)
         # Only the human session's messages should be in message_count
@@ -269,8 +277,105 @@ class TestAssembleOutput(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(json.dumps(msg) + "\n")
             session = {"file_path": path, "session_id": "no-cwd", "project_dir": "fallback-project"}
-            data = assemble_output(date(2026, 3, 25), [session])
+            data = assemble_output(date(2026, 3, 25), [session], timezone.utc)
             self.assertEqual(data["projects"][0]["project"], "fallback-project")
+
+    def test_messages_filtered_to_target_date(self):
+        """assemble_output includes only messages on target_date, even for multi-day sessions."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "multi_day.jsonl")
+            cwd = "/projects/test"  # non-temp path so it isn't filtered out
+            raw_msgs = [
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": "day 1 message"},
+                    "isMeta": False,
+                    "uuid": "a",
+                    "timestamp": "2026-03-25T10:00:00.000Z",
+                    "cwd": cwd,
+                },
+                {
+                    "type": "assistant",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "day 1 response"}]},
+                    "isMeta": False,
+                    "uuid": "b",
+                    "timestamp": "2026-03-25T10:01:00.000Z",
+                    "cwd": cwd,
+                },
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": "day 2 message"},
+                    "isMeta": False,
+                    "uuid": "c",
+                    "timestamp": "2026-03-26T10:00:00.000Z",
+                    "cwd": cwd,
+                },
+                {
+                    "type": "assistant",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "day 2 response"}]},
+                    "isMeta": False,
+                    "uuid": "d",
+                    "timestamp": "2026-03-26T10:01:00.000Z",
+                    "cwd": cwd,
+                },
+            ]
+            with open(path, "w") as f:
+                for m in raw_msgs:
+                    f.write(json.dumps(m) + "\n")
+
+            session = {"file_path": path, "session_id": "multi-day", "project_dir": "project"}
+
+            data25 = assemble_output(date(2026, 3, 25), [session], timezone.utc)
+            self.assertEqual(data25["stats"]["message_count"], 2)
+            msgs25 = data25["projects"][0]["sessions"][0]["messages"]
+            self.assertEqual(msgs25[0]["text"], "day 1 message")
+            self.assertEqual(msgs25[1]["text"], "day 1 response")
+
+            data26 = assemble_output(date(2026, 3, 26), [session], timezone.utc)
+            self.assertEqual(data26["stats"]["message_count"], 2)
+            msgs26 = data26["projects"][0]["sessions"][0]["messages"]
+            self.assertEqual(msgs26[0]["text"], "day 2 message")
+            self.assertEqual(msgs26[1]["text"], "day 2 response")
+
+    def test_summary_preserved_from_full_session_for_later_day(self):
+        """Summary uses the session's overall first user message, not the target date's first."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "multi_day.jsonl")
+            cwd = "/projects/test"  # non-temp path so it isn't filtered out
+            raw_msgs = [
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": "start ticket pank-1234"},
+                    "isMeta": False,
+                    "uuid": "a",
+                    "timestamp": "2026-03-25T10:00:00.000Z",
+                    "cwd": cwd,
+                },
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": "This session is being continued from a previous conversation"},
+                    "isMeta": False,
+                    "uuid": "b",
+                    "timestamp": "2026-03-26T10:00:00.000Z",
+                    "cwd": cwd,
+                },
+                {
+                    "type": "assistant",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "continuing work"}]},
+                    "isMeta": False,
+                    "uuid": "c",
+                    "timestamp": "2026-03-26T10:01:00.000Z",
+                    "cwd": cwd,
+                },
+            ]
+            with open(path, "w") as f:
+                for m in raw_msgs:
+                    f.write(json.dumps(m) + "\n")
+
+            session = {"file_path": path, "session_id": "multi-day", "project_dir": "project"}
+            data = assemble_output(date(2026, 3, 26), [session], timezone.utc)
+            summary = data["projects"][0]["sessions"][0]["summary"]
+            self.assertEqual(summary, "start ticket pank-1234")
 
 
 if __name__ == "__main__":
